@@ -4,24 +4,25 @@ on:
   push:
     branches: ["main"]
   schedule:
-    # Run automatically on the 26th of every month at 02:00 UTC (10:00 Taipei time)
-    - cron: "0 2 26 * *"
+    # Check daily at 02:17 UTC (10:17 Taipei time).
+    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
+    name: Check CAA data and build site
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -31,33 +32,50 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: "npm"
 
-      - name: Install dependencies
-        run: |
-          npm install
-          npm --prefix web install
-
-      - name: Sync Taiwan CAA Passenger Data (2009-present)
-        run: npm run sync
-
-      - name: Sync Taiwan CAA Cargo & OTP Data
-        run: npm run sync:tw-extra
-
-      - name: Export Static JSON Bundles
-        run: npm run export:static
-
-      - name: Build Frontend
-        run: npm run build
-
-      - name: Setup Pages
+      - name: Get published site URL
+        if: github.event_name == 'schedule'
+        id: pages
         uses: actions/configure-pages@v5
 
+      - name: Check CAA report catalogs
+        id: check
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: node server/publish_tw_caa.js check "$RUNNER_TEMP/caa-snapshot.json"
+
+      - name: Install dependencies
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          npm ci
+          npm --prefix web ci
+
+      - name: Sync and export Taiwan CAA data
+        if: steps.check.outputs.publish == 'true'
+        run: node server/publish_tw_caa.js build-data "$RUNNER_TEMP/caa-snapshot.json"
+
+      - name: Build frontend
+        if: steps.check.outputs.publish == 'true'
+        run: npm run build
+
       - name: Upload artifact
+        if: steps.check.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: "web/dist"
 
+  deploy:
+    name: Deploy website to GitHub Pages
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

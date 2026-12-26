@@ -47,8 +47,8 @@ async function parseAllLocal({ filterYms = null, onProgress } = {}) {
   return { parsed, totalRecords, warnings: allWarnings, emptyMonths };
 }
 
-async function syncFromCAA({ yms = null, force = false } = {}) {
-  const catalog = await fetchCatalog();
+async function syncFromCAA({ yms = null, force = false, catalog = null } = {}) {
+  catalog ??= await fetchCatalog();
   const targets = yms ? catalog.filter(c => yms.includes(c.ym)) : catalog;
   const dlResults = await downloadBatch(targets, { concurrency: 6, force });
   const okYms = dlResults.filter(r => r.ok).map(r => r.ym);

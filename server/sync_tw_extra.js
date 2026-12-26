@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const { getDb } = require('./db');
+const { fetchXlsLinks, fetchCargoCatalog, fetchOtpCatalog } = require('./scraper');
 
 const HEADERS = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' };
 const RAW_CARGO_DIR = path.join(__dirname, '..', 'data', 'raw_cargo');
@@ -35,23 +36,6 @@ function normalizeAirline(name) {
   return s;
 }
 
-async function fetchXlsLinks(articleId) {
-  const res = await fetch(`https://www.caa.gov.tw/article.aspx?a=${articleId}&lang=1`, { headers: HEADERS });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for a=${articleId}`);
-  const html = await res.text();
-  const re = /<a[^>]+href="([^"]*FileAtt\.ashx[^"]*)"[^>]*title="([^"]+)"[^>]*>/gi;
-  const list = [];
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    if (!/\.xlsx?$/i.test(m[2])) continue;
-    list.push({
-      url: m[1].replace(/^\.\.\//, 'https://www.caa.gov.tw/'),
-      title: m[2].trim(),
-    });
-  }
-  return list;
-}
-
 async function downloadCached(url, destPath) {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   if (fs.existsSync(destPath) && fs.statSync(destPath).size > 1024) {
@@ -59,7 +43,7 @@ async function downloadCached(url, destPath) {
   }
   for (let i = 1; i <= 3; i++) {
     try {
-      const res = await fetch(url, { headers: HEADERS });
+      const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(60_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
       fs.writeFileSync(destPath, buf);
@@ -72,10 +56,10 @@ async function downloadCached(url, destPath) {
 }
 
 // 1. Sync a=1736 (Airport 74-year annual cargo & pax history)
-async function syncAirportHistory() {
-  const links = await fetchXlsLinks(1736);
-  if (!links.length) return 0;
-  const filePath = await downloadCached(links[0].url, path.join(RAW_CARGO_DIR, 'airport_history_1736.xls'));
+async function syncAirportHistory(attachment = null) {
+  attachment ??= (await fetchXlsLinks(1736))[0];
+  if (!attachment) return 0;
+  const filePath = await downloadCached(attachment.url, path.join(RAW_CARGO_DIR, 'airport_history_1736.xls'));
   const wb = XLSX.readFile(filePath);
   const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
 
@@ -134,12 +118,8 @@ async function syncAirportHistory() {
 }
 
 // 2. Sync a=1738 (Taiwan Airlines Monthly Global Cargo & Load Factor, 2009-2026)
-async function syncAirlineCargo(minRocYear = 98) {
-  const links = await fetchXlsLinks(1738);
-  const targets = links.filter(l => {
-    const m = l.title.match(/(\d{2,3})年/);
-    return m && parseInt(m[1], 10) >= minRocYear;
-  });
+async function syncAirlineCargo(minRocYear = 98, { targets = null, strict = false } = {}) {
+  targets ??= await fetchCargoCatalog(minRocYear);
 
   const db = getDb();
   const ins = db.prepare(`
@@ -149,10 +129,10 @@ async function syncAirlineCargo(minRocYear = 98) {
 
   let savedRows = 0;
   for (const item of targets) {
-    const m = item.title.match(/(\d{2,3})年/);
-    const rocYear = parseInt(m[1], 10);
+    const { rocYear } = item;
     const filePath = await downloadCached(item.url, path.join(RAW_CARGO_DIR, `1738_${rocYear}.xls`));
     const wb = XLSX.readFile(filePath);
+    const rowsBefore = savedRows;
 
     db.exec('BEGIN TRANSACTION');
     try {
@@ -200,6 +180,7 @@ async function syncAirlineCargo(minRocYear = 98) {
           savedRows++;
         }
       }
+      if (strict && savedRows === rowsBefore) throw new Error(`No cargo records in ${item.title}`);
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -210,20 +191,8 @@ async function syncAirlineCargo(minRocYear = 98) {
 }
 
 // 3. Sync a=1750 (Taiwan Airlines Monthly On-Time Performance & Cancellations)
-async function syncOtp() {
-  const links = await fetchXlsLinks(1750);
-  const targets = [];
-  const seen = new Set();
-  for (const l of links) {
-    const m = l.title.match(/(\d{2,3})年(\d{1,2})月/);
-    if (!m) continue;
-    const year = parseInt(m[1], 10) + 1911;
-    const month = parseInt(m[2], 10);
-    const ym = `${year}-${String(month).padStart(2, '0')}`;
-    if (seen.has(ym)) continue;
-    seen.add(ym);
-    targets.push({ ym, url: l.url, title: l.title });
-  }
+async function syncOtp({ targets = null, strict = false } = {}) {
+  targets ??= await fetchOtpCatalog();
 
   // Download with concurrency=6
   let idx = 0;
@@ -234,13 +203,16 @@ async function syncOtp() {
       try {
         const ext = t.title.toLowerCase().endsWith('.xlsx') ? 'xlsx' : 'xls';
         const fp = await downloadCached(t.url, path.join(RAW_OTP_DIR, `${t.ym}.${ext}`));
-        downloaded.push({ ym: t.ym, fp });
+        downloaded.push({ ...t, fp });
       } catch (err) {
         console.error(`OTP download ${t.ym} failed:`, err.message);
       }
     }
   }
   await Promise.all(Array.from({ length: 6 }, () => worker()));
+  if (strict && downloaded.length !== targets.length) {
+    throw new Error(`Downloaded ${downloaded.length} of ${targets.length} OTP reports`);
+  }
 
   const db = getDb();
   const ins = db.prepare(`
@@ -253,20 +225,27 @@ async function syncOtp() {
   let savedRows = 0;
   db.exec('BEGIN TRANSACTION');
   try {
-    for (const { ym, fp } of downloaded) {
+    for (const { ym, title, fp } of downloaded) {
+      const rowsBefore = savedRows;
+      const monthly = !/月\s*[~～]/.test(title);
       let wb;
       try {
         wb = XLSX.readFile(fp);
-      } catch {
+      } catch (err) {
+        if (strict) throw new Error(`Could not read OTP workbook for ${ym}`, { cause: err });
         continue;
       }
 
-      const otpSheetName = wb.SheetNames.find(n => n.includes('準點')) || wb.SheetNames[0];
-      const cancelSheetName = wb.SheetNames.find(n => n.includes('取消'));
+      // Some monthly workbooks use generic tab names and identify the table in A1.
+      const findSheet = label => wb.SheetNames.find(name => name.includes(label))
+        ?? (monthly ? wb.SheetNames.find(name => cleanStr(wb.Sheets[name].A1?.v).includes(label)) : undefined);
+      const otpSheetName = findSheet('準點') || wb.SheetNames[0];
+      const cancelSheetName = findSheet('取消');
+      const airportHeader = monthly ? /機場|航空站/ : /機場/;
 
       const otpRows = XLSX.utils.sheet_to_json(wb.Sheets[otpSheetName], { header: 1, defval: '' });
       // Find header row with airlines (usually row 2, col 0 has "機場")
-      let hIdx = otpRows.findIndex(r => cleanStr(r[0]).includes('機場'));
+      let hIdx = otpRows.findIndex(r => airportHeader.test(cleanStr(r[0])));
       if (hIdx === -1) hIdx = 2;
       const hRow = otpRows[hIdx] || [];
 
@@ -287,7 +266,7 @@ async function syncOtp() {
       const cancelMap = new Map();
       if (cancelSheetName) {
         const cRows = XLSX.utils.sheet_to_json(wb.Sheets[cancelSheetName], { header: 1, defval: '' });
-        let chIdx = cRows.findIndex(r => cleanStr(r[0]).includes('機場'));
+        let chIdx = cRows.findIndex(r => airportHeader.test(cleanStr(r[0])));
         if (chIdx === -1) chIdx = 2;
         const chRow = cRows[chIdx] || [];
         const cTotalRow = cRows.find(r => /^合\s*計$/.test(cleanStr(r[0])));
@@ -312,7 +291,10 @@ async function syncOtp() {
         }
       }
 
-      if (!totalRow) continue;
+      if (!totalRow) {
+        if (strict && monthly) throw new Error(`No total row in OTP workbook for ${ym}`);
+        continue;
+      }
       for (const ac of airlineCols) {
         const dep = Math.round(toNum(totalRow[ac.col]));
         const del = Math.round(toNum(totalRow[ac.col + 1]));
@@ -342,6 +324,7 @@ async function syncOtp() {
         );
         savedRows++;
       }
+      if (strict && monthly && savedRows === rowsBefore) throw new Error(`No OTP records for ${ym}`);
     }
     db.exec('COMMIT');
   } catch (err) {

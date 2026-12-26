@@ -19,12 +19,48 @@ function ensureRawDir() {
  * [{ ym: '2026-10', rocYear: 115, month: 10, label: '115年10月', xlsUrl, odsUrl, pdfUrl, updatedAt }]
  */
 async function fetchCatalog() {
-  const res = await fetch(CAA_ARTICLE_URL, { headers: HEADERS });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch CAA catalog: HTTP ${res.status}`);
+  return parseCatalogHtml(await fetchArticle(CAA_ARTICLE_URL));
+}
+
+async function fetchArticle(url) {
+  const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`Failed to fetch CAA catalog ${url}: HTTP ${res.status}`);
+  return res.text();
+}
+
+function parseAttachments(html) {
+  const linkRe = /<a[^>]+href=["']([^"']*FileAtt\.ashx[^"']*)["'][^>]*title=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  return Array.from(html.matchAll(linkRe), ([, href, title, inner]) => ({
+    url: new URL(href.replace(/&amp;/g, '&'), CAA_ARTICLE_URL).href,
+    title: title.trim(),
+    updatedAt: inner.match(/最後更新日期：<b>([^<]+)<\/b>/)?.[1].trim() ?? null,
+    size: inner.match(/檔案大小：<b>([^<]+)<\/b>/)?.[1].trim() ?? null,
+  }));
+}
+
+async function fetchXlsLinks(articleId) {
+  const html = await fetchArticle(`https://www.caa.gov.tw/article.aspx?a=${articleId}&lang=1`);
+  return parseAttachments(html).filter(file => /\.xlsx?$/i.test(file.title));
+}
+
+async function fetchCargoCatalog(minRocYear = 98) {
+  const links = await fetchXlsLinks(1738);
+  return links.flatMap(file => {
+    const rocYear = Number(file.title.match(/(\d{2,3})年/)?.[1]);
+    return rocYear >= minRocYear ? [{ ...file, rocYear }] : [];
+  });
+}
+
+async function fetchOtpCatalog() {
+  const links = await fetchXlsLinks(1750);
+  const targets = new Map();
+  for (const file of links) {
+    const match = file.title.match(/(\d{2,3})年(\d{1,2})月/);
+    if (!match) continue;
+    const ym = `${Number(match[1]) + 1911}-${match[2].padStart(2, '0')}`;
+    if (!targets.has(ym)) targets.set(ym, { ...file, ym });
   }
-  const html = await res.text();
-  return parseCatalogHtml(html);
+  return [...targets.values()];
 }
 
 function parseCatalogHtml(html) {
@@ -47,21 +83,11 @@ function parseCatalogHtml(html) {
     if (seen.has(ym)) continue;
     seen.add(ym);
 
-    const linkRe = /<a[^>]+href=["']([^"']*FileAtt\.ashx[^"']*)["'][^>]*title=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
     const files = {};
-    let updatedAt = null;
-    let lm;
-    while ((lm = linkRe.exec(row)) !== null) {
-      const href = lm[1].replace(/^\.\.\//, 'https://www.caa.gov.tw/');
-      const title = lm[2];
-      const inner = lm[3];
-      const ext = title.split('.').pop().toLowerCase();
-      files[ext] = { url: href, title };
-      if (!updatedAt) {
-        const um = inner.match(/最後更新日期：<b>([^<]+)<\/b>/);
-        if (um) updatedAt = um[1].trim();
-      }
+    for (const file of parseAttachments(row)) {
+      files[file.title.split('.').pop().toLowerCase()] = file;
     }
+    const spreadsheet = files.xls || files.xlsx || files.ods;
 
     entries.push({
       ym,
@@ -72,7 +98,8 @@ function parseCatalogHtml(html) {
       xlsUrl: files.xls?.url || files.xlsx?.url || null,
       odsUrl: files.ods?.url || null,
       pdfUrl: files.pdf?.url || null,
-      updatedAt,
+      updatedAt: spreadsheet?.updatedAt ?? null,
+      size: spreadsheet?.size ?? null,
     });
   }
 
@@ -87,7 +114,7 @@ function getRawFilePath(ym) {
 async function downloadFile(url, destPath, retries = 3) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, { headers: HEADERS });
+      const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(60_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length < 1024) throw new Error(`File too small (${buf.length} bytes)`);
@@ -144,6 +171,9 @@ module.exports = {
   CAA_ARTICLE_URL,
   RAW_DIR,
   fetchCatalog,
+  fetchXlsLinks,
+  fetchCargoCatalog,
+  fetchOtpCatalog,
   parseCatalogHtml,
   getRawFilePath,
   downloadMonth,
